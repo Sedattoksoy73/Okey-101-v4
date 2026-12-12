@@ -299,7 +299,51 @@ class OkeyEngine {
         return tile;
     }
 
-    // 101 kurallarına göre yerden taş çekilebilir mi?
+    // Oyuncu elindeki taş + solundaki taşla bu tur 101 açabiliyor mu kontrol et (Bot ve deste sonu kontrolü)
+    canOpenWithLeftDiscard(playerIndex) {
+        const prevPlayer = (playerIndex + 3) % 4;
+        const pile = this.discards[prevPlayer];
+        if (!pile || pile.length === 0) {
+            return { allowed: false, reason: 'Solunuzda çekilecek taş yok.' };
+        }
+        if (this.players[playerIndex].hasOpened) {
+            return { allowed: true };
+        }
+        const topTile = pile[pile.length - 1];
+        const testHand = [...this.players[playerIndex].tiles, topTile];
+        const evalRes = this.evaluate101Hand(testHand);
+        const prevOpenedPairs = this.players[prevPlayer].openedType === 'pairs';
+        const katlamaliBlockRuns = Boolean(this.settings && this.settings.katlamali && prevOpenedPairs);
+
+        let canActuallyOpen = false;
+        if (!katlamaliBlockRuns && evalRes.canOpenRuns) {
+            const safeMelds = this._ensureDiscardTileLeft(testHand, evalRes.melds);
+            const safeScore = safeMelds.reduce((s, m) => s + m.score, 0);
+            const usedCount = safeMelds.reduce((s, m) => s + m.tiles.length, 0);
+            const usesTopTile = safeMelds.some(m => m.tiles.some(t => t.id === topTile.id));
+            if (safeScore >= evalRes.minRunScore && testHand.length - usedCount >= 1 && usesTopTile) {
+                canActuallyOpen = true;
+            }
+        }
+        if (!canActuallyOpen && evalRes.canOpenPairs) {
+            const maxPairs = Math.min(evalRes.pairs.length, Math.floor((testHand.length - 1) / 2));
+            const usesTopTile = evalRes.pairs.slice(0, maxPairs).some(pair => pair.some(t => t.id === topTile.id));
+            if (maxPairs >= evalRes.minPairs && usesTopTile) {
+                canActuallyOpen = true;
+            }
+        }
+        if (!canActuallyOpen) {
+            return {
+                allowed: false,
+                reason: katlamaliBlockRuns
+                    ? 'Katlamalı kuralı: Çift açan oyuncunun taşını yalnızca çift açmak için alabilirsiniz.'
+                    : `101 açmadan önce yandan alınan taşı kullanarak en az ${evalRes.minRunScore} puan veya ${evalRes.minPairs} çift açmanız gerekir.`
+            };
+        }
+        return { allowed: true };
+    }
+
+    // Yandan taş çekilebilir mi? (Oyuncu 101'i geçemese de çekip deneyebilir; açamazsa Taşı Bırak ile geri bırakabilir)
     canDrawFromDiscard(playerIndex) {
         if (this.gameOver || this.turn !== playerIndex || this.turnPhase !== 'draw') {
             return { allowed: false, reason: 'Sıra çekme aşamasında değil.' };
@@ -309,41 +353,6 @@ class OkeyEngine {
         if (pile.length === 0) {
             return { allowed: false, reason: 'Solunuzda çekilecek taş yok.' };
         }
-
-        if (!this.players[playerIndex].hasOpened) {
-            const topTile = pile[pile.length - 1];
-            const testHand = [...this.players[playerIndex].tiles, topTile];
-            const evalRes = this.evaluate101Hand(testHand);
-            const prevOpenedPairs = this.players[prevPlayer].openedType === 'pairs';
-            const katlamaliBlockRuns = Boolean(this.settings && this.settings.katlamali && prevOpenedPairs);
-
-            let canActuallyOpen = false;
-            if (!katlamaliBlockRuns && evalRes.canOpenRuns) {
-                const safeMelds = this._ensureDiscardTileLeft(testHand, evalRes.melds);
-                const safeScore = safeMelds.reduce((s, m) => s + m.score, 0);
-                const usedCount = safeMelds.reduce((s, m) => s + m.tiles.length, 0);
-                const usesTopTile = safeMelds.some(m => m.tiles.some(t => t.id === topTile.id));
-                if (safeScore >= evalRes.minRunScore && testHand.length - usedCount >= 1 && usesTopTile) {
-                    canActuallyOpen = true;
-                }
-            }
-            if (!canActuallyOpen && evalRes.canOpenPairs) {
-                const maxPairs = Math.min(evalRes.pairs.length, Math.floor((testHand.length - 1) / 2));
-                const usesTopTile = evalRes.pairs.slice(0, maxPairs).some(pair => pair.some(t => t.id === topTile.id));
-                if (maxPairs >= evalRes.minPairs && usesTopTile) {
-                    canActuallyOpen = true;
-                }
-            }
-            if (!canActuallyOpen) {
-                return {
-                    allowed: false,
-                    reason: katlamaliBlockRuns
-                        ? 'Katlamalı kuralı: Çift açan oyuncunun taşını yalnızca çift açmak için alabilirsiniz.'
-                        : `101 Okey kuralı: El açmadan yerden taş almak için o taşı kullanarak en az ${evalRes.minRunScore} puan veya ${evalRes.minPairs} çift açabilmelisiniz.`
-                };
-            }
-        }
-
         return { allowed: true };
     }
 
@@ -587,7 +596,8 @@ class OkeyEngine {
     }
 
     // Verilen taş grubunun geçerli bir Seri veya Düz Per olup olmadığını kontrol eder
-    isValidMeld(group) {
+    // requireExactOrder=true iken ıstakadaki diziliş sırası birebir kontrol edilir (örn: 12-13-Okey geçersiz, Okey-12-13 geçerlidir).
+    isValidMeld(group, requireExactOrder = false) {
         if (!group || group.length < 3 || group.length > 13) {
             return { valid: false };
         }
@@ -633,6 +643,41 @@ class OkeyEngine {
         }
 
         const L = group.length;
+        if (requireExactOrder) {
+            let inferredStart = null;
+            for (let i = 0; i < L; i++) {
+                const t = group[i];
+                if (t.isOkey) continue;
+                const candStart = t.value - i;
+                if (inferredStart === null) {
+                    inferredStart = candStart;
+                } else if (candStart !== inferredStart) {
+                    return bestSet || { valid: false };
+                }
+            }
+            const endPos = inferredStart + L - 1;
+            if (inferredStart === null || inferredStart < 1 || endPos > 13) {
+                return bestSet || { valid: false };
+            }
+            let score = 0;
+            for (let i = 0; i < L; i++) {
+                score += inferredStart + i;
+            }
+            const exactRun = {
+                valid: true,
+                type: 'run',
+                color: targetColor,
+                startPos: inferredStart,
+                endPos,
+                tiles: [...group],
+                score
+            };
+            if (bestSet && bestSet.score >= exactRun.score) {
+                return bestSet;
+            }
+            return exactRun;
+        }
+
         const mapped = regulars.map(t => ({ tile: t, pos: t.value }));
         const minPos = Math.min(...mapped.map(m => m.pos));
         const maxPos = Math.max(...mapped.map(m => m.pos));
@@ -1180,7 +1225,7 @@ class OkeyEngine {
         for (const entry of groups) {
             const g = entry.tiles;
             if (g.length >= 3) {
-                const res = this.isValidMeld(g);
+                const res = this.isValidMeld(g, true);
                 if (res.valid) {
                     melds.push(res);
                     totalScore += res.score;
@@ -1852,6 +1897,11 @@ class OkeyEngine {
         const canDiscardCheck = this.canDrawFromDiscard(playerIndex);
         if (!canDiscardCheck.allowed) return 'deck';
 
+        const p = this.players[playerIndex];
+        if (!p.hasOpened && !this.canOpenWithLeftDiscard(playerIndex).allowed) {
+            return 'deck';
+        }
+
         const prevPlayer = (playerIndex + 3) % 4;
         const candidateTile = this.discards[prevPlayer][this.discards[prevPlayer].length - 1];
         if (!candidateTile) return 'deck';
@@ -1863,10 +1913,7 @@ class OkeyEngine {
             return 'deck';
         }
 
-        const p = this.players[playerIndex];
-
         if (!p.hasOpened) {
-            // canDrawFromDiscard zaten 101 açmayı garantiledi
             return 'discard';
         }
 

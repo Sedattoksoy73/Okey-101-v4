@@ -941,7 +941,7 @@
                     return;
                 }
                 if (player.mustOpenThisTurn && !player.hasOpened) {
-                    this.sendError(clientId, 'Yerden taş aldınız! Bu tur önce Seri Aç veya Çift Aç yapmalısınız.');
+                    this.sendError(clientId, 'Yerden taş aldınız! Bu tur el açmalı veya "Taşı Bırak" ile taşı geri bırakmalısınız.');
                     return;
                 }
 
@@ -1004,7 +1004,10 @@
             const engine = room.engine;
             if (engine.gameOver) return false;
             const cur = engine.players[engine.turn];
-            if (cur && cur.isHuman && engine.turnPhase === 'draw' && engine.deck.length === 0 && !engine.canDrawFromDiscard(engine.turn)) {
+            const canUseLeft = cur && (cur.hasOpened
+                ? engine.canDrawFromDiscard(engine.turn).allowed
+                : engine.canOpenWithLeftDiscard(engine.turn).allowed);
+            if (cur && cur.isHuman && engine.turnPhase === 'draw' && engine.deck.length === 0 && !canUseLeft) {
                 engine.finishRoundByDeckExhaustion();
                 this.clearTurnTimer(room);
                 room.lastMessage = 'Deste bitti! Kalan taşlar ceza puanlarına eklendi.';
