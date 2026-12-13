@@ -1057,14 +1057,11 @@
                     }
 
                     if (!bot.hasOpened) {
-                        const evalRes = engine.evaluate101Hand(bot.tiles);
-                        const diff = engine.getBotDifficulty();
-                        const shouldOpenNow = bot.mustOpenThisTurn || diff !== 'easy' || Math.random() < 0.65;
-                        if (evalRes.canOpen && shouldOpenNow) {
-                            const openType = (diff === 'hard' && evalRes.canOpenPairs && !evalRes.canOpenRuns)
-                                ? 'pairs'
-                                : (evalRes.canOpenRuns ? 'runs' : 'pairs');
-                            const res = engine.open101Hand(seat, openType);
+                        const chosenOpenType = typeof engine.decideAiOpen === 'function'
+                            ? engine.decideAiOpen(seat)
+                            : null;
+                        if (chosenOpenType) {
+                            const res = engine.open101Hand(seat, chosenOpenType);
                             if (res.success) {
                                 if (res.allPairsCancelled) {
                                     this.clearTurnTimer(room);
@@ -1072,21 +1069,58 @@
                                     this.broadcastRoom(room, 'win');
                                     return;
                                 }
-                                const label = openType === 'runs' ? `${res.score} puan` : `${res.pairs} çift`;
+                                const label = chosenOpenType === 'runs' ? `${res.score} puan` : `${res.pairs} çift`;
                                 room.lastMessage = `${bot.name} elini masaya açtı! (${label})`;
                                 this.broadcastRoom(room, 'move');
                                 await this.sleep(600);
                                 if (room.phase !== 'playing' || engine.gameOver || expectedToken !== room.roundToken) return;
                             }
                         }
+
+                        // Güvenlik ağı: yandan taş çekip kurallara göre açamadıysa taşı geri bırakıp desteden çek (asla kilitlenme!)
+                        if (bot.mustOpenThisTurn && !bot.hasOpened) {
+                            if (engine.canReturnDrawnDiscard(seat)) {
+                                engine.returnDrawnDiscard(seat);
+                                if (engine.deck.length === 0) {
+                                    engine.finishRoundByDeckExhaustion();
+                                    this.clearTurnTimer(room);
+                                    room.lastMessage = 'Deste bitti! Kalan taşlar ceza puanlarına eklendi.';
+                                    this.broadcastRoom(room, 'win');
+                                    return;
+                                }
+                                engine.drawFromDeck(seat);
+                                room.lastMessage = `${bot.name} ortadan taş çekti.`;
+                                this.broadcastRoom(room, 'draw');
+                                await this.sleep(450);
+                                if (room.phase !== 'playing' || engine.gameOver || expectedToken !== room.roundToken) return;
+                            } else {
+                                bot.mustOpenThisTurn = false;
+                            }
+                        }
                     }
 
                     if (bot.hasOpened) {
                         const diff = engine.getBotDifficulty();
-                        const extra = engine.openAdditional101Melds(seat);
-                        const laid = (diff === 'easy' && Math.random() < 0.45) ? 0 : engine.autoLayOffAllPossible(seat, true);
-                        if (extra.success || laid > 0) {
-                            room.lastMessage = `${bot.name} masaya per/taş işledi.`;
+                        let totalMeldsAdded = 0;
+                        let totalTilesLaid = 0;
+                        // Okey çalma -> yeni per açma -> taş işleme zincirini sonuna kadar uygula
+                        for (let iter = 0; iter < 8; iter++) {
+                            const laid = (diff === 'easy' && iter === 0 && Math.random() < 0.35)
+                                ? 0
+                                : engine.autoLayOffAllPossible(seat, true);
+                            const extra = engine.openAdditional101Melds(seat);
+                            const addedCount = extra && extra.success ? (extra.count || 0) : 0;
+                            totalMeldsAdded += addedCount;
+                            totalTilesLaid += laid;
+                            if (laid === 0 && addedCount === 0) break;
+                            if (bot.tiles.length <= 1) break;
+                        }
+                        if (totalMeldsAdded > 0 || totalTilesLaid > 0) {
+                            room.lastMessage = totalMeldsAdded > 0 && totalTilesLaid > 0
+                                ? `${bot.name} masaya ${totalMeldsAdded} yeni per açtı, ${totalTilesLaid} taş işledi.`
+                                : (totalMeldsAdded > 0
+                                    ? `${bot.name} masaya ${totalMeldsAdded} yeni per açtı.`
+                                    : `${bot.name} masaya ${totalTilesLaid} taş işledi.`);
                             this.broadcastRoom(room, 'move');
                             await this.sleep(450);
                             if (room.phase !== 'playing' || engine.gameOver || expectedToken !== room.roundToken) return;
@@ -1097,15 +1131,32 @@
                         const lastTile = bot.tiles[0];
                         const winRes = engine.finishRoundWithWinner(seat, lastTile.id, 'normal');
                         this.clearTurnTimer(room);
-                        room.lastMessage = winRes && winRes.discardedOkey
-                            ? `${bot.name} OKEY atarak 101 elini bitirdi!`
-                            : `${bot.name} 101 elini bitirdi!`;
+                        if (winRes && winRes.winType === 'elden_okey') {
+                            room.lastMessage = `${bot.name} ELDEN OKEY atarak 101 elini bitirdi!`;
+                        } else if (winRes && winRes.winType === 'elden') {
+                            room.lastMessage = `${bot.name} ELDEN 101 elini bitirdi!`;
+                        } else if (winRes && winRes.winType === 'pairs_okey') {
+                            room.lastMessage = `${bot.name} ÇİFT + OKEY atarak 101 elini bitirdi!`;
+                        } else if (winRes && winRes.winType === 'pairs') {
+                            room.lastMessage = `${bot.name} ÇİFT ile 101 elini bitirdi!`;
+                        } else if (winRes && winRes.discardedOkey) {
+                            room.lastMessage = `${bot.name} OKEY atarak 101 elini bitirdi!`;
+                        } else {
+                            room.lastMessage = `${bot.name} 101 elini bitirdi!`;
+                        }
                         this.broadcastRoom(room, 'win');
                         return;
                     }
 
                     const discardTileId = engine.decideAiDiscard(seat);
-                    engine.discardTile(seat, discardTileId);
+                    const discarded = engine.discardTile(seat, discardTileId);
+                    if (!discarded) {
+                        // Son çare güvenlik ağı: eğer bir sebeple taş atılamadıysa turu kilitleme
+                        bot.mustOpenThisTurn = false;
+                        if (bot.tiles.length > 0) {
+                            engine.discardTile(seat, bot.tiles[0].id);
+                        }
+                    }
 
                     if (engine.deck.length === 0) {
                         engine.finishRoundByDeckExhaustion();
@@ -1116,7 +1167,13 @@
                     }
 
                     const nextName = engine.players[engine.turn].name;
-                    room.lastMessage = `${bot.name} taş attı. Sıra: ${nextName}`;
+                    if (discarded && discarded._penaltyReason === 'okey_discard_penalty') {
+                        room.lastMessage = `${bot.name} OKEY attı! (+101 ceza) · Sıra: ${nextName}`;
+                    } else if (discarded && discarded._penaltyReason === 'islek_tile_penalty') {
+                        room.lastMessage = `${bot.name} işlek taş attı! (+101 ceza) · Sıra: ${nextName}`;
+                    } else {
+                        room.lastMessage = `${bot.name} taş attı. Sıra: ${nextName}`;
+                    }
                     this.scheduleTurnTimer(room);
                     this.broadcastRoom(room, 'discard');
                     await this.sleep(400);

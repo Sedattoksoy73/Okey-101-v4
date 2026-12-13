@@ -1436,52 +1436,114 @@ class OkeyEngine {
     }
 
     // En az 1 atılacak taş kalacak şekilde açılacak perleri ayarla
-    _ensureDiscardTileLeft(allTiles, meldsToOpen) {
+    // mustIncludeTileId verilirse o taş kesinlikle açılan perlerin içinde korunur
+    _ensureDiscardTileLeft(allTiles, meldsToOpen, mustIncludeTileId = null) {
         const usedIds = new Set();
         meldsToOpen.forEach(m => m.tiles.forEach(t => usedIds.add(t.id)));
         const remaining = allTiles.filter(t => !usedIds.has(t.id));
         if (remaining.length >= 1) return meldsToOpen;
 
         const adjusted = meldsToOpen.map(m => ({ ...m, tiles: [...m.tiles] }));
+        let bestCandidate = null;
+
         for (let i = 0; i < adjusted.length; i++) {
             const m = adjusted[i];
-            if (m.tiles.length >= 4) {
-                if (m.type === 'set') {
-                    m.tiles.pop();
-                    m.score = m.value * m.tiles.length;
-                    return adjusted;
+            if (m.tiles.length < 4) continue;
+
+            if (m.type === 'set') {
+                for (let k = 0; k < m.tiles.length; k++) {
+                    const removed = m.tiles[k];
+                    if (mustIncludeTileId !== null && removed.id === mustIncludeTileId) continue;
+                    const newTiles = m.tiles.filter((_, idx) => idx !== k);
+                    const check = this.isValidMeld(newTiles);
+                    if (!check.valid) continue;
+                    const scoreLoss = m.score - check.score;
+                    // Okey'i son bitiş taşı olarak elde bırakabiliyorsak büyük öncelik ver
+                    const priority = (removed.isOkey ? 1000 : 0) - scoreLoss;
+                    if (!bestCandidate || priority > bestCandidate.priority) {
+                        bestCandidate = { idx: i, meld: check, priority };
+                    }
                 }
-                if (m.type === 'run') {
+            } else if (m.type === 'run') {
+                const head = m.tiles[0];
+                if (mustIncludeTileId === null || head.id !== mustIncludeTileId) {
                     const trimmedHead = this.isValidMeld(m.tiles.slice(1));
                     if (trimmedHead.valid) {
-                        adjusted[i] = trimmedHead;
-                        return adjusted;
+                        const scoreLoss = m.score - trimmedHead.score;
+                        const priority = (head.isOkey ? 1000 : 0) - scoreLoss;
+                        if (!bestCandidate || priority > bestCandidate.priority) {
+                            bestCandidate = { idx: i, meld: trimmedHead, priority };
+                        }
                     }
+                }
+                const tail = m.tiles[m.tiles.length - 1];
+                if (mustIncludeTileId === null || tail.id !== mustIncludeTileId) {
                     const trimmedTail = this.isValidMeld(m.tiles.slice(0, -1));
                     if (trimmedTail.valid) {
-                        adjusted[i] = trimmedTail;
-                        return adjusted;
+                        const scoreLoss = m.score - trimmedTail.score;
+                        const priority = (tail.isOkey ? 1000 : 0) - scoreLoss;
+                        if (!bestCandidate || priority > bestCandidate.priority) {
+                            bestCandidate = { idx: i, meld: trimmedTail, priority };
+                        }
                     }
                 }
             }
         }
 
+        if (bestCandidate) {
+            adjusted[bestCandidate.idx] = bestCandidate.meld;
+            return adjusted;
+        }
+
         if (adjusted.length > 1) {
-            adjusted.pop();
+            // mustIncludeTileId içermeyen en düşük puanlı peri çıkar
+            let dropIdx = -1;
+            let lowestScore = Infinity;
+            for (let i = 0; i < adjusted.length; i++) {
+                const hasMust = mustIncludeTileId !== null && adjusted[i].tiles.some(t => t.id === mustIncludeTileId);
+                if (!hasMust && adjusted[i].score < lowestScore) {
+                    lowestScore = adjusted[i].score;
+                    dropIdx = i;
+                }
+            }
+            if (dropIdx !== -1) {
+                adjusted.splice(dropIdx, 1);
+            } else {
+                adjusted.pop();
+            }
         }
         return adjusted;
     }
 
     open101Hand(playerIndex, openType = 'runs') {
         const p = this.players[playerIndex];
+        const drawnId = (p.drawnDiscardTileId !== null && p.drawnDiscardTileId !== undefined)
+            ? p.drawnDiscardTileId
+            : null;
+        const prevPlayer = (playerIndex + 3) % 4;
+        const katlamaliBlockRuns = Boolean(
+            drawnId !== null &&
+            this.settings &&
+            this.settings.katlamali &&
+            this.players[prevPlayer] &&
+            this.players[prevPlayer].openedType === 'pairs'
+        );
+
         const evalRes = this.evaluate101Hand(p.tiles);
 
-        if (openType === 'runs' && evalRes.canOpenRuns) {
-            const finalMelds = this._ensureDiscardTileLeft(p.tiles, evalRes.melds);
+        if (openType === 'runs' && evalRes.canOpenRuns && !katlamaliBlockRuns) {
+            const finalMelds = this._ensureDiscardTileLeft(p.tiles, evalRes.melds, drawnId);
             const finalScore = finalMelds.reduce((s, m) => s + m.score, 0);
             const reqRuns = this.minRunScoreToOpen || 101;
-            if (finalScore < reqRuns || p.tiles.length - finalMelds.reduce((s, m) => s + m.tiles.length, 0) < 1) {
+            const usedCount = finalMelds.reduce((s, m) => s + m.tiles.length, 0);
+            if (finalScore < reqRuns || p.tiles.length - usedCount < 1) {
                 return { success: false };
+            }
+            if (drawnId !== null) {
+                const usedDrawn = finalMelds.some(m => m.tiles.some(t => t.id === drawnId));
+                if (!usedDrawn) {
+                    return { success: false, reason: 'must_use_drawn_discard' };
+                }
             }
 
             p.hasOpened = true;
@@ -1517,13 +1579,31 @@ class OkeyEngine {
             }));
 
             const reqPairs = this.minPairsToOpen || 5;
-            const usedCount = pairsToOpen.length * 2;
-            if (p.tiles.length - usedCount < 1 && pairsToOpen.length > reqPairs) {
-                pairsToOpen = pairsToOpen.slice(0, pairsToOpen.length - 1);
+            if (p.tiles.length - pairsToOpen.length * 2 < 1 && pairsToOpen.length > reqPairs) {
+                // drawnId içermeyen bir çifti çıkar (mümkünse Okey içeren çifti tercih ederek Okey'i bitiş taşı bırak)
+                let dropIdx = -1;
+                for (let i = pairsToOpen.length - 1; i >= 0; i--) {
+                    const hasDrawn = drawnId !== null && pairsToOpen[i].tiles.some(t => t.id === drawnId);
+                    if (!hasDrawn) {
+                        dropIdx = i;
+                        if (pairsToOpen[i].tiles.some(t => t.isOkey)) break;
+                    }
+                }
+                if (dropIdx !== -1) {
+                    pairsToOpen.splice(dropIdx, 1);
+                } else {
+                    pairsToOpen = pairsToOpen.slice(0, pairsToOpen.length - 1);
+                }
             }
 
             if (pairsToOpen.length < reqPairs || p.tiles.length - pairsToOpen.length * 2 < 1) {
                 return { success: false };
+            }
+            if (drawnId !== null) {
+                const usedDrawn = pairsToOpen.some(m => m.tiles.some(t => t.id === drawnId));
+                if (!usedDrawn) {
+                    return { success: false, reason: 'must_use_drawn_discard' };
+                }
             }
 
             p.hasOpened = true;
@@ -1564,38 +1644,75 @@ class OkeyEngine {
         if (!p.hasOpened || p.tiles.length <= 1) return { success: false, count: 0 };
 
         const canLayPairs = p.openedType === 'pairs' || this.hasAnyPairOpenerOnTable();
-        let addedMelds = [];
+        const addedRuns = [];
+        const addedPairs = [];
+        let workingTiles = [...p.tiles];
 
         if (p.openedType === 'pairs') {
-            const { pairs } = this.findPairs(p.tiles);
+            // Eğer Okey hariç taşların tamamı çift olabiliyorsa Okey'i son bitiş taşı olarak sakla (-202/-404!)
+            const okeys = workingTiles.filter(t => t.isOkey);
+            const regs = workingTiles.filter(t => !t.isOkey);
+            let pairSource = workingTiles;
+            if (okeys.length === 1 && regs.length >= 2 && regs.length % 2 === 0) {
+                const regPairs = this.findPairs(regs);
+                if (regPairs.leftovers.length === 0) {
+                    pairSource = regs;
+                }
+            }
+            const { pairs } = this.findPairs(pairSource);
             for (const pair of pairs) {
-                if (p.tiles.length - (addedMelds.length + 1) * 2 >= 1) {
-                    addedMelds.push({
+                if (workingTiles.length - 2 >= 1) {
+                    addedPairs.push({
                         type: 'pair',
                         tiles: [...pair],
                         score: this.calculatePairScore(pair)
                     });
+                    const pairIds = new Set(pair.map(t => t.id));
+                    workingTiles = workingTiles.filter(t => !pairIds.has(t.id));
                 }
             }
         } else {
-            const { melds } = this.findBestNonOverlappingMelds(p.tiles, 'run');
-            if (melds.length > 0) {
-                addedMelds = this._ensureDiscardTileLeft(p.tiles, melds);
+            // Önce Okey'i son bitiş taşı olarak saklayarak el bitirilebiliyor mu kontrol et
+            const okeys = workingTiles.filter(t => t.isOkey);
+            const regs = workingTiles.filter(t => !t.isOkey);
+            let chosenMelds = [];
+            if (okeys.length >= 1 && regs.length >= 3) {
+                const regOnly = this.findBestNonOverlappingMelds(regs, 'run');
+                if (regOnly.usedTileIds.size === regs.length && okeys.length === 1) {
+                    chosenMelds = regOnly.melds;
+                }
             }
-            if (addedMelds.length === 0 && canLayPairs) {
-                const { pairs } = this.findPairs(p.tiles);
+            if (chosenMelds.length === 0) {
+                const { melds } = this.findBestNonOverlappingMelds(workingTiles, 'run');
+                if (melds.length > 0) {
+                    chosenMelds = this._ensureDiscardTileLeft(workingTiles, melds);
+                }
+            }
+            for (const m of chosenMelds) {
+                if (workingTiles.length - m.tiles.length >= 1) {
+                    addedRuns.push(m);
+                    const mIds = new Set(m.tiles.map(t => t.id));
+                    workingTiles = workingTiles.filter(t => !mIds.has(t.id));
+                }
+            }
+            // Masada başkası çift açtıysa kalan taşlardan çift de işleyebilir
+            if (canLayPairs && workingTiles.length >= 3) {
+                const { pairs } = this.findPairs(workingTiles);
                 for (const pair of pairs) {
-                    if (p.tiles.length - (addedMelds.length + 1) * 2 >= 1) {
-                        addedMelds.push({
+                    if (workingTiles.length - 2 >= 1) {
+                        addedPairs.push({
                             type: 'pair',
                             tiles: [...pair],
                             score: this.calculatePairScore(pair)
                         });
+                        const pairIds = new Set(pair.map(t => t.id));
+                        workingTiles = workingTiles.filter(t => !pairIds.has(t.id));
                     }
                 }
             }
         }
 
+        const addedMelds = [...addedRuns, ...addedPairs];
         if (addedMelds.length === 0) return { success: false, count: 0 };
 
         const openedIds = new Set();
@@ -1605,15 +1722,25 @@ class OkeyEngine {
         }
 
         p.openedMelds.push(...addedMelds);
-        this.tableOpenedMelds.push({
-            playerIndex,
-            playerName: p.name,
-            type: addedMelds[0].type === 'pair' ? 'pairs' : 'runs',
-            melds: addedMelds
-        });
+        if (addedRuns.length > 0) {
+            this.tableOpenedMelds.push({
+                playerIndex,
+                playerName: p.name,
+                type: 'runs',
+                melds: addedRuns
+            });
+        }
+        if (addedPairs.length > 0) {
+            this.tableOpenedMelds.push({
+                playerIndex,
+                playerName: p.name,
+                type: 'pairs',
+                melds: addedPairs
+            });
+        }
         p.tiles = p.tiles.filter(t => !openedIds.has(t.id));
 
-        return { success: true, count: addedMelds.length };
+        return { success: true, count: addedMelds.length, runCount: addedRuns.length, pairCount: addedPairs.length };
     }
 
     // Masadaki açık perdeki (çift, seri veya düz per) OKEY taşını yerine geçen gerçek taşla değiştirip alabilme
@@ -1709,7 +1836,6 @@ class OkeyEngine {
             const endPos = startPos + meld.tiles.length - 1;
 
             if (tile.isOkey) {
-                // Yeni Okey yalnızca serinin başına veya sonuna eklenebilir (mevcut taşlar yerinde kalır)
                 if (endPos < 13) {
                     const newTiles = [...meld.tiles, tile];
                     return {
@@ -1843,7 +1969,10 @@ class OkeyEngine {
         return { success: true, tile, meld: extended };
     }
 
-    // Elindeki işlenebilecek tüm taşları masaya işle (önce yerdeki Okey'leri değiştirip alır; alınan Okey ıstakada kalır!)
+    // Elindeki işlenebilecek tüm taşları öncelik sırasıyla masaya işle:
+    // 1) Önce masadaki Okey'leri değiştirip al (rakiplere +101 ceza + bedava Okey!)
+    // 2) Sonra normal taşları (en yüksek puanlıdan başlayarak) işle — böylece elde Okey varsa son bitiş taşı olarak kalır!
+    // 3) En son çare: elde tam 2 taş kalmışsa ve normal taş işlenemiyorsa Okey'i işleyip bitir!
     autoLayOffAllPossible(playerIndex, allowOkeyLayoff = false) {
         const p = this.players[playerIndex];
         if (!p.hasOpened) return 0;
@@ -1851,22 +1980,27 @@ class OkeyEngine {
         let laidOffCount = 0;
         let changed = true;
 
+        const isOpponentEntry = (entry) => {
+            if (entry.playerIndex === playerIndex) return false;
+            if (this.settings && this.settings.paired && this.getPartnerIndex(playerIndex) === entry.playerIndex) {
+                return false;
+            }
+            return true;
+        };
+
         while (changed) {
             changed = false;
-            // Okey taşları otomatik olarak masaya işlenmez (yerden alınan Okey oyuncunun ıstakasında kalır)
-            const candidateTiles = p.tiles.filter(t => allowOkeyLayoff || !t.isOkey);
 
-            for (const tile of candidateTiles) {
-                for (let eIdx = 0; eIdx < this.tableOpenedMelds.length; eIdx++) {
-                    const entry = this.tableOpenedMelds[eIdx];
+            // AŞAMA 1: Okey takası (önce rakiplerin perlerinden Okey çal!)
+            const nonOkeys = p.tiles.filter(t => !t.isOkey);
+            const entryOrder = this.tableOpenedMelds
+                .map((entry, eIdx) => ({ entry, eIdx, opp: isOpponentEntry(entry) }))
+                .sort((a, b) => (b.opp ? 1 : 0) - (a.opp ? 1 : 0));
+
+            for (const tile of nonOkeys) {
+                for (const { entry, eIdx } of entryOrder) {
                     for (let mIdx = 0; mIdx < entry.melds.length; mIdx++) {
-                        const meld = entry.melds[mIdx];
-                        const canSwap = this.canSwapOkeyFromMeld(tile, meld).valid;
-                        const pairBlocked = p.openedType === 'pairs' &&
-                            (entry.playerIndex === playerIndex || this.getMeldTurnLayoffCount(eIdx, mIdx) >= 2);
-                        const canAdd = !pairBlocked && !tile.isOkey && p.tiles.length > 1 && this.canAddTileToMeld(tile, meld).valid;
-                        const canAddOkey = !pairBlocked && allowOkeyLayoff && tile.isOkey && p.tiles.length === 2 && this.canAddTileToMeld(tile, meld).valid;
-                        if (canSwap || canAdd || canAddOkey) {
+                        if (this.canSwapOkeyFromMeld(tile, entry.melds[mIdx]).valid) {
                             const res = this.layOffTileToTableMeld(playerIndex, tile.id, eIdx, mIdx);
                             if (res.success) {
                                 laidOffCount++;
@@ -1879,17 +2013,216 @@ class OkeyEngine {
                 }
                 if (changed) break;
             }
+            if (changed) continue;
+
+            // AŞAMA 2: Normal taşları işle (yüksek değerli taşları önce işle ki çift açan 2 taş sınırına takılsa bile büyük taşlar gitsin)
+            if (p.tiles.length > 1) {
+                const sortedRegulars = p.tiles
+                    .filter(t => !t.isOkey)
+                    .sort((a, b) => b.value - a.value);
+
+                for (const tile of sortedRegulars) {
+                    for (let eIdx = 0; eIdx < this.tableOpenedMelds.length; eIdx++) {
+                        const entry = this.tableOpenedMelds[eIdx];
+                        if (p.openedType === 'pairs' && entry.playerIndex === playerIndex) continue;
+                        for (let mIdx = 0; mIdx < entry.melds.length; mIdx++) {
+                            if (p.openedType === 'pairs' && this.getMeldTurnLayoffCount(eIdx, mIdx) >= 2) continue;
+                            if (this.canAddTileToMeld(tile, entry.melds[mIdx]).valid) {
+                                const res = this.layOffTileToTableMeld(playerIndex, tile.id, eIdx, mIdx);
+                                if (res.success) {
+                                    laidOffCount++;
+                                    changed = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if (changed) break;
+                    }
+                    if (changed) break;
+                }
+            }
+            if (changed) continue;
+
+            // AŞAMA 3: Yalnızca bitirme hamlesi için Okey işleme (elde 2 taş kaldıysa ve diğer taş işlenemediyse)
+            if (allowOkeyLayoff && p.tiles.length === 2) {
+                const okeyTile = p.tiles.find(t => t.isOkey);
+                if (okeyTile) {
+                    for (let eIdx = 0; eIdx < this.tableOpenedMelds.length; eIdx++) {
+                        const entry = this.tableOpenedMelds[eIdx];
+                        if (p.openedType === 'pairs' && entry.playerIndex === playerIndex) continue;
+                        for (let mIdx = 0; mIdx < entry.melds.length; mIdx++) {
+                            if (p.openedType === 'pairs' && this.getMeldTurnLayoffCount(eIdx, mIdx) >= 2) continue;
+                            if (this.canAddTileToMeld(okeyTile, entry.melds[mIdx]).valid) {
+                                const res = this.layOffTileToTableMeld(playerIndex, okeyTile.id, eIdx, mIdx);
+                                if (res.success) {
+                                    laidOffCount++;
+                                    changed = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if (changed) break;
+                    }
+                }
+            }
         }
 
         return laidOffCount;
     }
 
     // ========================================================
-    // AI BOT KARARLARI (101 OKEY — KOLAY / ORTA / ZOR)
+    // AI BOT KARARLARI (101 OKEY — GELİŞMİŞ KOLAY / ORTA / ZOR)
     // ========================================================
 
     getBotDifficulty() {
         return (this.settings && this.settings.botDifficulty) || 'medium';
+    }
+
+    // Masada görünen tüm taşları say (taş sayma / ölü taş analizi)
+    getBotVisibleTileCounts(playerIndex) {
+        const seen = new Map();
+        const bump = (t) => {
+            if (!t || t.isOkey) return;
+            const key = `${t.color}:${t.value}`;
+            seen.set(key, (seen.get(key) || 0) + 1);
+        };
+
+        if (this.indicator) bump(this.indicator);
+        const p = this.players[playerIndex];
+        if (p && Array.isArray(p.tiles)) {
+            p.tiles.forEach(bump);
+        }
+        for (const entry of this.tableOpenedMelds) {
+            for (const meld of entry.melds) {
+                for (const t of meld.tiles) bump(t);
+            }
+        }
+        for (const pile of this.discards) {
+            for (const t of pile) bump(t);
+        }
+
+        return {
+            seen,
+            unseenCount: (color, value) => {
+                if (value < 1 || value > 13) return 0;
+                const count = seen.get(`${color}:${value}`) || 0;
+                return Math.max(0, 2 - count);
+            }
+        };
+    }
+
+    // Bir taşın bu oyuncu tarafından masaya kurallara uygun şekilde işlenip işlenemeyeceğini kontrol et
+    canPlayerLegallyLayOffTile(playerIndex, tile) {
+        const p = this.players[playerIndex];
+        if (!p || !p.hasOpened || !tile) return false;
+        for (let eIdx = 0; eIdx < this.tableOpenedMelds.length; eIdx++) {
+            const entry = this.tableOpenedMelds[eIdx];
+            for (let mIdx = 0; mIdx < entry.melds.length; mIdx++) {
+                const meld = entry.melds[mIdx];
+                if (!tile.isOkey && this.canSwapOkeyFromMeld(tile, meld).valid) {
+                    return true;
+                }
+                if (p.openedType === 'pairs') {
+                    if (entry.playerIndex === playerIndex) continue;
+                    if (this.getMeldTurnLayoffCount(eIdx, mIdx) >= 2) continue;
+                }
+                if (this.canAddTileToMeld(tile, meld).valid) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    // Botun el açma kararı (Seri / Çift / Bekle) — tüm 101 ve Katlamalı kurallarına %100 uyumlu
+    decideAiOpen(playerIndex) {
+        const p = this.players[playerIndex];
+        if (!p || p.hasOpened) return null;
+
+        const diff = this.getBotDifficulty();
+        const drawnId = (p.drawnDiscardTileId !== null && p.drawnDiscardTileId !== undefined)
+            ? p.drawnDiscardTileId
+            : null;
+        const prevPlayer = (playerIndex + 3) % 4;
+        const katlamaliBlockRuns = Boolean(
+            drawnId !== null &&
+            this.settings &&
+            this.settings.katlamali &&
+            this.players[prevPlayer] &&
+            this.players[prevPlayer].openedType === 'pairs'
+        );
+
+        const evalRes = this.evaluate101Hand(p.tiles);
+        let validRuns = false;
+        let runsLeftCount = Infinity;
+        let runsLeftPenalty = Infinity;
+
+        if (!katlamaliBlockRuns && evalRes.canOpenRuns) {
+            const safeMelds = this._ensureDiscardTileLeft(p.tiles, evalRes.melds, drawnId);
+            const safeScore = safeMelds.reduce((s, m) => s + m.score, 0);
+            const usedIds = new Set();
+            safeMelds.forEach(m => m.tiles.forEach(t => usedIds.add(t.id)));
+            const usesDrawn = drawnId === null || usedIds.has(drawnId);
+            if (safeScore >= evalRes.minRunScore && p.tiles.length - usedIds.size >= 1 && usesDrawn) {
+                validRuns = true;
+                const leftTiles = p.tiles.filter(t => !usedIds.has(t.id));
+                runsLeftCount = leftTiles.length;
+                runsLeftPenalty = leftTiles.reduce((s, t) => s + (t.isOkey ? 0 : t.value), 0);
+            }
+        }
+
+        let validPairs = false;
+        let pairsLeftCount = Infinity;
+        let pairsLeftPenalty = Infinity;
+
+        if (evalRes.canOpenPairs) {
+            let pairsList = [...evalRes.pairs];
+            if (p.tiles.length - pairsList.length * 2 < 1 && pairsList.length > evalRes.minPairs) {
+                let dropIdx = pairsList.length - 1;
+                if (drawnId !== null) {
+                    const alt = pairsList.findIndex(pr => !pr.some(t => t.id === drawnId));
+                    if (alt !== -1) dropIdx = alt;
+                }
+                pairsList.splice(dropIdx, 1);
+            }
+            const usedIds = new Set();
+            pairsList.forEach(pr => pr.forEach(t => usedIds.add(t.id)));
+            const usesDrawn = drawnId === null || usedIds.has(drawnId);
+            if (pairsList.length >= evalRes.minPairs && p.tiles.length - usedIds.size >= 1 && usesDrawn) {
+                validPairs = true;
+                const leftTiles = p.tiles.filter(t => !usedIds.has(t.id));
+                pairsLeftCount = leftTiles.length;
+                pairsLeftPenalty = leftTiles.reduce((s, t) => s + (t.isOkey ? 0 : t.value), 0);
+            }
+        }
+
+        if (!validRuns && !validPairs) return null;
+
+        // Kolay modda mecbur değilse bazen açmayı bir tur geciktirebilir
+        if (!p.mustOpenThisTurn && diff === 'easy' && Math.random() < 0.25) {
+            return null;
+        }
+
+        if (validRuns && !validPairs) return 'runs';
+        if (validPairs && !validRuns) return 'pairs';
+
+        // İkisi de geçerliyse:
+        // 1. Tek turda bitiş (Elden / Çift bitiş) varsa onu seç!
+        if (runsLeftCount === 1) return 'runs';
+        if (pairsLeftCount === 1) return 'pairs';
+
+        // 2. Diğer 3 oyuncu zaten çift açtıysa ve el kötüyse çift açıp eli cezasız iptal et!
+        const otherPairsCount = this.players.filter((pl, idx) => idx !== playerIndex && pl.hasOpened && pl.openedType === 'pairs').length;
+        if (diff === 'hard' && otherPairsCount === 3 && runsLeftPenalty > 35) {
+            return 'pairs';
+        }
+
+        // 3. Çift açmak kaybedince 2 kat ceza yazdığı için, çift açık ara daha az taş/ceza bırakmadıkça seri açmak daha güvenlidir
+        if (pairsLeftCount <= 3 && pairsLeftPenalty * 2 < runsLeftPenalty) {
+            return 'pairs';
+        }
+
+        return 'runs';
     }
 
     decideAiDraw(playerIndex) {
@@ -1898,39 +2231,67 @@ class OkeyEngine {
         if (!canDiscardCheck.allowed) return 'deck';
 
         const p = this.players[playerIndex];
-        if (!p.hasOpened && !this.canOpenWithLeftDiscard(playerIndex).allowed) {
-            return 'deck';
-        }
-
         const prevPlayer = (playerIndex + 3) % 4;
         const candidateTile = this.discards[prevPlayer][this.discards[prevPlayer].length - 1];
         if (!candidateTile) return 'deck';
 
+        // Henüz açmamışsa: sadece kurallara uygun olarak o taşla el açabiliyorsa yerden alabilir
+        if (!p.hasOpened) {
+            if (!this.canOpenWithLeftDiscard(playerIndex).allowed) {
+                return 'deck';
+            }
+            if (candidateTile.isOkey) return 'discard';
+            if (diff === 'easy' && Math.random() < 0.45) {
+                return 'deck';
+            }
+            return 'discard';
+        }
+
+        // Zaten elini açmış bot için akıllı yerden çekme analizi:
+        // 1. Okey ise her zaman al
         if (candidateTile.isOkey) return 'discard';
 
-        // Kolay modda bot çoğu zaman yerden stratejik taş almak yerine desteden çeker
-        if (diff === 'easy' && Math.random() < 0.72) {
+        // 2. Masadaki bir perden Okey çalabiliyorsa her zaman al (hem Okey kazanır hem rakiplere ceza!)
+        const canSwapOkey = this.tableOpenedMelds.some(e =>
+            e.melds.some(m => this.canSwapOkeyFromMeld(candidateTile, m).valid)
+        );
+        if (canSwapOkey) {
+            return (diff === 'easy' && Math.random() < 0.35) ? 'deck' : 'discard';
+        }
+
+        // 3. Masadaki bir pere kurallara uygun işlenebiliyorsa al (hem taş eksiltir hem soldaki rakibe 10*değer ceza!)
+        if (this.canPlayerLegallyLayOffTile(playerIndex, candidateTile)) {
+            return (diff === 'easy' && Math.random() < 0.45) ? 'deck' : 'discard';
+        }
+
+        // 4. Çift açmış oyuncu yeni seri/düz per açamaz; sadece elinde yeni bir ÇİFT oluşturuyorsa al!
+        if (p.openedType === 'pairs') {
+            if (p.tiles.length >= 2) {
+                const formsNewPair = p.tiles.some(t => !t.isOkey && t.color === candidateTile.color && t.value === candidateTile.value);
+                if (formsNewPair) {
+                    return (diff === 'easy' && Math.random() < 0.45) ? 'deck' : 'discard';
+                }
+            }
             return 'deck';
         }
 
-        if (!p.hasOpened) {
-            return 'discard';
-        }
-
-        const canSwapOkey = this.tableOpenedMelds.some(e => e.melds.some(m => this.canSwapOkeyFromMeld(candidateTile, m).valid));
-        if (canSwapOkey) return 'discard';
-
-        const canLayOff = this.tableOpenedMelds.some(e => e.melds.some(m => this.canAddTileToMeld(candidateTile, m).valid));
-        if (canLayOff) return 'discard';
-
-        const currentMelds = this.findBestNonOverlappingMelds(p.tiles, diff === 'hard' ? 'score' : 'run');
+        // 5. Seri açmış oyuncu: bu taşla hemen masaya indirebileceği yeni bir per (veya masada çift açan varsa çift) oluşuyorsa al!
         const testHand = [...p.tiles, candidateTile];
-        const newMelds = this.findBestNonOverlappingMelds(testHand, diff === 'hard' ? 'score' : 'run');
-        if (newMelds.usedTileIds.size > currentMelds.usedTileIds.size) {
-            return 'discard';
+        const currentMelds = this.findBestNonOverlappingMelds(p.tiles, 'run');
+        const newMelds = this.findBestNonOverlappingMelds(testHand, 'run');
+        if (
+            newMelds.usedTileIds.has(candidateTile.id) &&
+            newMelds.usedTileIds.size > currentMelds.usedTileIds.size &&
+            testHand.length - newMelds.usedTileIds.size >= 1
+        ) {
+            return (diff === 'easy' && Math.random() < 0.45) ? 'deck' : 'discard';
         }
-        if (diff === 'hard' && newMelds.totalScore >= currentMelds.totalScore + 12) {
-            return 'discard';
+
+        if (this.hasAnyPairOpenerOnTable() && p.tiles.length >= 2) {
+            const formsPair = p.tiles.some(t => !t.isOkey && t.color === candidateTile.color && t.value === candidateTile.value);
+            if (formsPair && diff !== 'easy') {
+                return 'discard';
+            }
         }
 
         return 'deck';
@@ -1938,65 +2299,169 @@ class OkeyEngine {
 
     decideAiDiscard(playerIndex) {
         const diff = this.getBotDifficulty();
-        const tiles = this.players[playerIndex].tiles;
+        const p = this.players[playerIndex];
+        const tiles = p.tiles;
+        if (!tiles || tiles.length === 0) return null;
+        if (tiles.length === 1) return tiles[0].id;
+
         const nonOkeys = tiles.filter(t => !t.isOkey);
         if (nonOkeys.length === 0) return tiles[0].id;
 
-        const { usedTileIds } = this.findBestNonOverlappingMelds(tiles, diff === 'hard' ? 'score' : 'run');
-        let pool = nonOkeys.filter(t => !usedTileIds.has(t.id));
-        if (pool.length === 0) {
-            pool = nonOkeys;
-        }
-
-        // Kolay mod: bağlantısız taşlardan rastgele birini at (bazen hata yapabilir)
+        // Kolay mod: Okey atmaz, çoğunlukla işlek taş da atmaz ama ileri seviye taş sayma yapmaz
         if (diff === 'easy') {
-            if (Math.random() < 0.55) {
-                return pool[Math.floor(Math.random() * pool.length)].id;
+            const { usedTileIds } = p.openedType === 'pairs'
+                ? { usedTileIds: this.findPairs(tiles).usedIds }
+                : this.findBestNonOverlappingMelds(tiles, 'run');
+            let pool = nonOkeys.filter(t => !usedTileIds.has(t.id));
+            if (pool.length === 0) pool = nonOkeys;
+            const safePool = pool.filter(t => !this.isTilePlayableOnTable(t));
+            const activePool = (safePool.length > 0 && Math.random() < 0.94) ? safePool : pool;
+            if (Math.random() < 0.35) {
+                return activePool[Math.floor(Math.random() * activePool.length)].id;
             }
-            // Düşük değerli taşları da atarak ceza riskini tam optimize etmez
-            const shuffled = [...pool].sort(() => Math.random() - 0.5);
-            return shuffled[0].id;
+            activePool.sort((a, b) => b.value - a.value);
+            return activePool[0].id;
         }
 
-        // Çift biriktirme eğilimi (özellikle zor modda 4+ çift varsa çiftleri koru)
-        const pairProtectedIds = new Set();
-        if (diff === 'hard' && !this.players[playerIndex].hasOpened) {
-            const pairEval = this.findPairs(tiles);
-            if (pairEval.pairs.length >= 4) {
-                pairEval.pairs.forEach(pair => pair.forEach(t => pairProtectedIds.add(t.id)));
-            }
+        // ORTA ve ZOR MOD: Tecrübeli 101 Okey stratejisi
+        // 1. İşlek taş koruması (+101 ceza yememek için işlek olmayan taş varsa kesinlikle işlek taş atma!)
+        const safeNonOkeys = nonOkeys.filter(t => !this.isTilePlayableOnTable(t));
+        const allowedBase = safeNonOkeys.length > 0 ? safeNonOkeys : nonOkeys;
+
+        // 2. Aktif strateji (Çift mi, Seri mi?)
+        const pairEval = this.findPairs(tiles);
+        const runEval = this.findBestNonOverlappingMelds(tiles, !p.hasOpened ? 'score' : 'run');
+        const minRunReq = this.minRunScoreToOpen || 101;
+        const isPairsStrategy = p.openedType === 'pairs' || (
+            !p.hasOpened &&
+            pairEval.pairs.length >= 4 &&
+            runEval.totalScore < minRunReq - 20
+        );
+
+        const protectedIds = isPairsStrategy ? pairEval.usedIds : runEval.usedTileIds;
+
+        // Korunmayan güvenli taşlardan seç; hepsi korunuyorsa güvenli taşların tamamından en az zararlısını seç
+        let pool = allowedBase.filter(t => !protectedIds.has(t.id));
+        if (pool.length === 0) {
+            pool = allowedBase;
+        }
+
+        // 3. Taş sayma ve masa/rakip analizi
+        const counts = this.getBotVisibleTileCounts(playerIndex);
+        const nextSeat = (playerIndex + 1) % 4;
+        const nextPlayer = this.players[nextSeat];
+        const nextDiscards = this.discards[nextSeat] || [];
+        const isEndgame = this.deck.length <= 12 || this.players.some((pl, idx) => idx !== playerIndex && pl.hasOpened && pl.tiles.length <= 3);
+
+        // Sağdaki oyuncunun (sıradaki rakibin) daha önce attığı taşlar — bunlara benzer taş atmak çok daha güvenlidir
+        const nextDiscardedExact = new Set(nextDiscards.filter(t => !t.isOkey).map(t => `${t.color}:${t.value}`));
+        const nextDiscardedNeighbors = new Set();
+        for (const dt of nextDiscards) {
+            if (dt.isOkey) continue;
+            if (dt.value > 1) nextDiscardedNeighbors.add(`${dt.color}:${dt.value - 1}`);
+            if (dt.value < 13) nextDiscardedNeighbors.add(`${dt.color}:${dt.value + 1}`);
         }
 
         const scored = pool.map(candidate => {
-            let linkScore = 0;
-            for (const other of tiles) {
-                if (other.id === candidate.id || other.isOkey) continue;
-                if (other.color === candidate.color) {
-                    const diffVal = Math.abs(other.value - candidate.value);
-                    if (diffVal === 1) linkScore += 4;
-                    else if (diffVal === 2) linkScore += 2;
-                    else if (diffVal === 0) linkScore += (diff === 'hard' ? 2.5 : 1);
-                } else if (other.value === candidate.value) {
-                    linkScore += 3;
+            let keepScore = 0;
+
+            // Katman 1: Halihazırda geçerli per/çift içindeki taşları koru
+            if (protectedIds.has(candidate.id)) {
+                keepScore += 100;
+            }
+
+            // Katman 2: El içi sinerji (bağlantılı taşları asla gereksiz bozma)
+            let connectionCount = 0;
+
+            if (isPairsStrategy) {
+                const twinUnseen = counts.unseenCount(candidate.color, candidate.value);
+                if (twinUnseen >= 1) {
+                    keepScore += (diff === 'hard' ? 18 : 14);
+                    connectionCount = 1;
+                } else {
+                    keepScore -= 4;
+                }
+            } else {
+                let duplicateCount = 0;
+
+                for (const other of tiles) {
+                    if (other.id === candidate.id || other.isOkey) continue;
+                    if (other.color === candidate.color) {
+                        const dv = Math.abs(other.value - candidate.value);
+                        if (dv === 1) {
+                            connectionCount++;
+                            const lowEnd = Math.min(candidate.value, other.value) - 1;
+                            const highEnd = Math.max(candidate.value, other.value) + 1;
+                            const liveOuts = counts.unseenCount(candidate.color, lowEnd) + counts.unseenCount(candidate.color, highEnd);
+                            // 101 açmadan önce yüksek değerli bağlantılı taşlar açılış için çok değerlidir
+                            const highBonus = (!p.hasOpened && candidate.value >= 7) ? (candidate.value * 0.45) : 0;
+                            keepScore += 18 + highBonus + (diff === 'hard' ? liveOuts * 2.0 : liveOuts * 0.8);
+                        } else if (dv === 2) {
+                            const midVal = (candidate.value + other.value) / 2;
+                            const midOuts = counts.unseenCount(candidate.color, midVal);
+                            if (midOuts > 0) {
+                                connectionCount++;
+                                const highBonus = (!p.hasOpened && candidate.value >= 8) ? (candidate.value * 0.25) : 0;
+                                keepScore += 9 + highBonus + (diff === 'hard' ? midOuts * 1.5 : 0.6);
+                            }
+                        } else if (dv === 0) {
+                            duplicateCount++;
+                        }
+                    } else if (other.value === candidate.value) {
+                        connectionCount++;
+                        let otherColorsLive = 0;
+                        for (const col of OKEY_COLORS) {
+                            if (col !== candidate.color && col !== other.color) {
+                                otherColorsLive += counts.unseenCount(col, candidate.value);
+                            }
+                        }
+                        const highBonus = (!p.hasOpened && candidate.value >= 7) ? (candidate.value * 0.45) : 0;
+                        keepScore += 14 + highBonus + (diff === 'hard' ? otherColorsLive * 1.4 : 0.6);
+                    }
+                }
+
+                // Seri oynarken aynı taşın 2. kopyası (çift gitmiyorsak) eli tıkar -> atılması tercih edilir
+                if (duplicateCount > 0) {
+                    keepScore -= (diff === 'hard' ? 12 : 6);
+                }
+
+                // Hiç bağlantısı yoksa ve etrafındaki komşular da tükendiyse ölü taştır -> ilk at!
+                if (connectionCount === 0 && diff === 'hard') {
+                    const liveAdj = counts.unseenCount(candidate.color, candidate.value - 1) +
+                        counts.unseenCount(candidate.color, candidate.value + 1);
+                    if (liveAdj === 0) {
+                        keepScore -= 3.5;
+                    }
                 }
             }
 
-            if (pairProtectedIds.has(candidate.id)) {
-                linkScore += 6;
-            }
-
-            // Orta ve zor mod: masadaki açık perlere işlenebilecek işlek taşları atma (+101 ceza riski!)
-            if (diff === 'hard' || diff === 'medium') {
-                if (this.isTilePlayableOnTable(candidate)) {
-                    linkScore += (diff === 'hard' ? 20 : 14);
+            // Katman 3: Bağlantısız taşlar arasında rakip güvenliği ve ceza optimizasyonu
+            const candKey = `${candidate.color}:${candidate.value}`;
+            if (nextDiscardedExact.has(candKey)) {
+                keepScore -= (diff === 'hard' ? 3.5 : 1.8);
+            } else if (nextDiscardedNeighbors.has(candKey)) {
+                keepScore -= (diff === 'hard' ? 1.5 : 0.7);
+            } else if (diff === 'hard' && !isEndgame && nextPlayer && nextPlayer.hasOpened) {
+                // Sıradaki rakip açmışsa canlı yüksek taşları atarken temkinli ol (10*değer ceza riski)
+                const liveNear = counts.unseenCount(candidate.color, candidate.value - 1) +
+                    counts.unseenCount(candidate.color, candidate.value + 1);
+                if (liveNear >= 2) {
+                    keepScore += candidate.value * 0.16;
                 }
             }
 
-            return { tile: candidate, linkScore };
+            // El açıldıktan sonra veya oyun sonunda yüksek sayılı gereksiz taşları öncelikle elden çıkar
+            if (p.hasOpened) {
+                keepScore -= candidate.value * (isEndgame ? 0.55 : 0.25);
+            } else if (connectionCount === 0) {
+                keepScore -= candidate.value * (isEndgame ? 0.35 : 0.15);
+            }
+
+            return { tile: candidate, keepScore };
         });
 
-        // 101'de bağlantısız taşlar arasında yüksek sayılı olanı önce at (ceza riskini azalt)
-        scored.sort((a, b) => a.linkScore - b.linkScore || (b.tile.value - a.tile.value));
+        // En düşük keepScore'a sahip taşı at (eşitlikte yüksek sayılı olanı at)
+        scored.sort((a, b) => a.keepScore - b.keepScore || (b.tile.value - a.tile.value));
         return scored[0].tile.id;
     }
 }
